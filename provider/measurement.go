@@ -507,6 +507,33 @@ func (r *measurementResource) Update(ctx context.Context, req resource.UpdateReq
 			// Existing cohort: diff probe_ids and update participants.
 			msmID := uint64(stateCohort.MsmID.ValueInt64())
 
+			// A measurement in a terminal status (stopped, archived, ...)
+			// cannot be mutated: the API answers 410 Gone to participation
+			// requests. Recreate it instead. No stop is needed since it is
+			// already dead; the new ID overwrites the old one in state.
+			info, err := r.clients.msm.GetMeasurement(ctx, msmID)
+			if err != nil && !errors.Is(err, plan.ErrMsmNotFound) {
+				resp.Diagnostics.AddError(
+					fmt.Sprintf("Failed to read measurement for cohort %q", cohortName),
+					err.Error(),
+				)
+				return
+			}
+			if errors.Is(err, plan.ErrMsmNotFound) || plan.IsTerminalMsmStatus(info.StatusID) {
+				newID, err := r.clients.apply.CreateMeasurement(ctx, buildCohortSpec(planData, i, ids))
+				if err != nil {
+					resp.Diagnostics.AddError(
+						fmt.Sprintf("Failed to recreate terminal measurement for cohort %q", cohortName),
+						err.Error(),
+					)
+					return
+				}
+				planData.Cohorts[i].MsmID = types.Int64Value(int64(newID))
+				planData.Cohorts[i].ProbeIDs = probeIDsToSet(ids)
+				delete(stateByName, cohortName)
+				continue
+			}
+
 			oldIDs := make(map[uint32]struct{}, len(stateCohort.ProbeIDs.Elements()))
 			for _, e := range stateCohort.ProbeIDs.Elements() {
 				oldIDs[uint32(e.(types.Int64).ValueInt64())] = struct{}{}
@@ -551,20 +578,7 @@ func (r *measurementResource) Update(ctx context.Context, req resource.UpdateReq
 			delete(stateByName, cohortName)
 		} else {
 			// New cohort: create measurement.
-			spec := plan.MsmSpec{
-				Key:      plan.MsmKey{Name: planData.Name.ValueString(), Cohort: cohortName},
-				Target:   planData.Target.ValueString(),
-				Type:     plan.MsmType(planData.MsmType.ValueString()),
-				AF:       int(planData.AF.ValueInt64()),
-				Interval: int(planData.Cohorts[i].IntervalSeconds.ValueInt64()),
-				ProbeIDs: ids,
-
-				HttpMethod:  planData.HttpMethod.ValueString(),
-				HttpPath:    planData.HttpPath.ValueString(),
-				HttpPort:    uint(planData.HttpPort.ValueInt64()),
-				HttpVersion: planData.HttpVersion.ValueString(),
-				Options:     buildMsmOptions(planData),
-			}
+			spec := buildCohortSpec(planData, i, ids)
 			msmID, err := r.clients.apply.CreateMeasurement(ctx, spec)
 			if err != nil {
 				resp.Diagnostics.AddError(
@@ -618,6 +632,24 @@ var (
 	validHttpMethods  = map[string]bool{"GET": true, "HEAD": true, "POST": true}
 	validHttpVersions = map[string]bool{"1.0": true, "1.1": true}
 )
+
+// buildCohortSpec builds the MsmSpec for cohort i of the planned measurement.
+func buildCohortSpec(m measurementModel, i int, probeIDs []uint32) plan.MsmSpec {
+	return plan.MsmSpec{
+		Key:      plan.MsmKey{Name: m.Name.ValueString(), Cohort: m.Cohorts[i].Name.ValueString()},
+		Target:   m.Target.ValueString(),
+		Type:     plan.MsmType(m.MsmType.ValueString()),
+		AF:       int(m.AF.ValueInt64()),
+		Interval: int(m.Cohorts[i].IntervalSeconds.ValueInt64()),
+		ProbeIDs: probeIDs,
+
+		HttpMethod:  m.HttpMethod.ValueString(),
+		HttpPath:    m.HttpPath.ValueString(),
+		HttpPort:    uint(m.HttpPort.ValueInt64()),
+		HttpVersion: m.HttpVersion.ValueString(),
+		Options:     buildMsmOptions(m),
+	}
+}
 
 func validateMeasurement(m measurementModel) diag.Diagnostics {
 	var diags diag.Diagnostics
